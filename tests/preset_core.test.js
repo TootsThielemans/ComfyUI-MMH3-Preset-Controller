@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   applyPreset,
   buildPresetMatrix,
+  buildUpdatedPresetActions,
   captureNodeAction,
   parseMode,
   resolveTarget,
@@ -306,7 +307,7 @@ test("builds an effective matrix grouped by root and subgraph paths", () => {
   const modeRow = matrix.rows.find((row) => row.nodeLabel.startsWith("Turbo LoRA") && row.field === "mode");
   assert.equal(modeRow.defaultCell.value, "bypass");
   assert.equal(modeRow.cells["Dareties/8 step"].value, "bypass");
-  assert.equal(modeRow.cells["Dareties/8 step"].source, "default");
+  assert.equal(modeRow.cells["Dareties/8 step"].source, "implicit");
   assert.equal(modeRow.cells["Turbo/10 step"].value, "active");
 
   const stepsRow = matrix.rows.find((row) => row.field === "steps");
@@ -315,4 +316,141 @@ test("builds an effective matrix grouped by root and subgraph paths", () => {
   assert.equal(stepsRow.cells["Turbo/10 step"].value, 10);
   assert.equal(stepsRow.different, true);
   assert.deepEqual(matrix.warnings, []);
+});
+
+
+test("empty preset config is valid before the first preset is saved", () => {
+  const config = { defaults: [], presets: {} };
+  assert.deepEqual(sortedPresetNames(config), []);
+  const matrix = buildPresetMatrix(config, { _nodes: [] });
+  assert.deepEqual(matrix.presets, []);
+  assert.deepEqual(matrix.rows, []);
+});
+
+test("implicitly bypasses nodes managed by other presets while leaving unmanaged nodes untouched", () => {
+  const oldNode = node(1, "OldNode", [widget("value", 1)]);
+  const laterManaged = node(2, "OptionalPatch", [widget("strength", 0.8)]);
+  const neverManaged = node(3, "Unmanaged", [widget("value", 9)]);
+  const graph = { _nodes: [oldNode, laterManaged, neverManaged] };
+  const config = {
+    presets: {
+      A: [{ target: { id: 1, type: "OldNode" }, mode: "active" }],
+      B: [{ target: { id: 2, type: "OptionalPatch" }, mode: "active" }],
+    },
+  };
+
+  const result = applyPreset(config, "A", { graph, canvas: {} });
+  assert.equal(result.aborted, false);
+  assert.equal(oldNode.mode, 0);
+  assert.equal(laterManaged.mode, 4);
+  assert.equal(neverManaged.mode, 0);
+  assert.deepEqual(result.errors, []);
+});
+
+test("explicit selected preset state wins over defaults and implicit bypass", () => {
+  const patch = node(2, "OptionalPatch");
+  patch.mode = 4;
+  const graph = { _nodes: [patch] };
+  const config = {
+    defaults: [{ target: { id: 2 }, mode: "never" }],
+    presets: {
+      A: [],
+      B: [{ target: { id: 2, type: "OptionalPatch" }, mode: "active" }],
+    },
+  };
+
+  applyPreset(config, "A", { graph, canvas: {} });
+  assert.equal(patch.mode, 4, "implicit bypass must override the shared default for an absent managed node");
+  applyPreset(config, "B", { graph, canvas: {} });
+  assert.equal(patch.mode, 0, "explicit selected preset mode must win last");
+});
+
+test("implicit bypass works for graph-qualified subgraph targets", () => {
+  const internal = node(7, "InternalPatch");
+  const subgraph = { id: "nested-a", _nodes: [internal] };
+  internal.graph = subgraph;
+  const wrapper = node(10, "SubgraphWrapper");
+  wrapper.subgraph = subgraph;
+  const rootNode = node(1, "RootNode");
+  const root = { _nodes: [rootNode, wrapper] };
+  const config = {
+    presets: {
+      Old: [{ target: { id: 1, type: "RootNode" }, mode: "active" }],
+      New: [{ target: { graph_id: "nested-a", id: 7, type: "InternalPatch" }, mode: "active" }],
+    },
+  };
+
+  const result = applyPreset(config, "Old", { graph: root, canvas: {} });
+  assert.equal(result.aborted, false);
+  assert.equal(internal.mode, 4);
+  assert.equal(wrapper.mode, 0);
+});
+
+test("stale target in an unselected preset is a warning, not an apply blocker", () => {
+  const current = node(1, "Current");
+  const graph = { _nodes: [current] };
+  const config = {
+    presets: {
+      Current: [{ target: { id: 1, type: "Current" }, mode: "active" }],
+      Stale: [{ target: { id: 999, type: "Gone" }, mode: "active" }],
+    },
+  };
+  const result = applyPreset(config, "Current", { graph, canvas: {} });
+  assert.equal(result.aborted, false);
+  assert.equal(result.errors.length, 0);
+  assert.match(result.warnings[0], /matched no nodes/);
+});
+
+test("updates a selected preset by recapturing existing members and merging new draft nodes", () => {
+  const existing = node(1, "Sampler", [widget("steps", 12)]);
+  existing.mode = 0;
+  const added = node(2, "Patch", [widget("strength", 0.65)]);
+  added.mode = 4;
+  const graph = { _nodes: [existing, added] };
+  const config = {
+    presets: {
+      Turbo: [{ target: { id: 1, type: "Sampler" }, mode: "active", widgets: { steps: 10 } }],
+    },
+  };
+  const draft = [captureNodeAction(added).action, captureNodeAction(existing).action];
+
+  const updated = buildUpdatedPresetActions(config, "Turbo", graph, draft);
+  assert.equal(updated.existingNodes, 1);
+  assert.equal(updated.newDraftNodes, 1);
+  assert.equal(updated.actions.length, 2, "duplicate existing draft target must replace, not duplicate");
+  const sampler = updated.actions.find((action) => action.target.id === 1);
+  const patch = updated.actions.find((action) => action.target.id === 2);
+  assert.equal(sampler.widgets.steps, 12);
+  assert.equal(patch.mode, "bypass");
+});
+
+test("updating preserves existing members even when the draft is empty", () => {
+  const first = node(1, "First", [widget("value", "now")]);
+  const second = node(2, "Second", [widget("value", 3)]);
+  const graph = { _nodes: [first, second] };
+  const config = {
+    presets: {
+      Saved: [
+        { target: { id: 1, type: "First" }, widgets: { value: "old" } },
+        { target: { id: 2, type: "Second" }, widgets: { value: 2 } },
+      ],
+    },
+  };
+  const updated = buildUpdatedPresetActions(config, "Saved", graph, []);
+  assert.equal(updated.actions.length, 2);
+  assert.equal(updated.actions.find((action) => action.target.id === 1).widgets.value, "now");
+  assert.equal(updated.actions.find((action) => action.target.id === 2).widgets.value, 3);
+});
+
+test("updating refuses to silently drop a deleted or replaced stored target", () => {
+  const graph = { _nodes: [node(1, "ReplacementType")] };
+  const config = {
+    presets: {
+      Saved: [{ target: { id: 1, type: "OriginalType" }, mode: "active" }],
+    },
+  };
+  assert.throws(
+    () => buildUpdatedPresetActions(config, "Saved", graph, []),
+    /stored targets no longer resolve/,
+  );
 });

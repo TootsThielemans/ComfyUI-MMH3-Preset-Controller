@@ -3,12 +3,14 @@ import { api } from "../../scripts/api.js";
 import {
   applyPreset,
   buildPresetMatrix,
+  buildUpdatedPresetActions,
   captureNodeAction,
   sortedPresetNames,
   validateConfig,
 } from "./preset_core.js";
 
 const CONTROLLER_CLASS = "MMH3PresetController";
+const EMPTY_PRESET_VALUE = "No presets saved";
 const RELOAD_COMMAND = "↻ Reload presets.json + reapply";
 const states = new WeakMap();
 const captureBuffer = new Map();
@@ -98,18 +100,19 @@ async function loadConfig(
   const config = await fetchConfig();
   const names = sortedPresetNames(config);
   state.config = config;
-  setComboValues(widget, [...names, RELOAD_COMMAND]);
+  setComboValues(widget, names.length ? [...names, RELOAD_COMMAND] : [EMPTY_PRESET_VALUE, RELOAD_COMMAND]);
 
-  let selected = names.includes(previous) ? previous : names[0];
+  const selected = names.includes(previous) ? previous : (names[0] ?? EMPTY_PRESET_VALUE);
+  const hasPreset = names.includes(selected);
   state.suppress = true;
   widget.value = selected;
   state.suppress = false;
-  state.lastPreset = selected;
+  state.lastPreset = hasPreset ? selected : null;
   markGraphChanged(node);
 
-  if (initial && config.options?.apply_on_load === true) {
+  if (hasPreset && initial && config.options?.apply_on_load === true) {
     applySelected(node, selected, { quiet: true });
-  } else if (reapply) {
+  } else if (hasPreset && reapply) {
     applySelected(node, selected);
   }
 }
@@ -188,13 +191,58 @@ async function saveCaptureAsPreset(node) {
   }
 }
 
+
+async function updateSelectedPreset(node) {
+  const state = states.get(node);
+  const widget = controllerWidget(node);
+  if (!state || !widget || state.updating) return;
+
+  const name = String(state.lastPreset ?? widget.value ?? "").trim();
+  if (!name || name === RELOAD_COMMAND || !state.config?.presets?.[name]) {
+    toast("warn", "No preset selected", "Select the preset to update first.", 4000);
+    return;
+  }
+
+  state.updating = true;
+  try {
+    const draftActions = [...captureBuffer.values()].map((item) => item.action);
+    const updated = buildUpdatedPresetActions(state.config, name, app.graph, draftActions);
+    const draftText = updated.newDraftNodes > 0
+      ? ` plus ${updated.newDraftNodes} new draft node${updated.newDraftNodes === 1 ? "" : "s"}`
+      : "";
+    const confirmed = await confirmDialog(
+      "Update selected preset?",
+      `Update "${name}" from ${updated.existingNodes} existing node${updated.existingNodes === 1 ? "" : "s"}${draftText}?`,
+    );
+    if (!confirmed) return;
+
+    await postCapturedPreset(name, updated.actions, true);
+    captureBuffer.clear();
+    await loadConfig(node, { selectPreset: name });
+    if (presetMatrixHost) void refreshPresetMatrix(presetMatrixHost);
+
+    const skipped = updated.skippedConnected.length + updated.skippedUnserializable.length;
+    toast(
+      skipped ? "warn" : "success",
+      `Updated preset: ${name}`,
+      `Recaptured ${updated.existingNodes} existing node${updated.existingNodes === 1 ? "" : "s"}${draftText}; preset draft cleared.${skipped ? ` ${skipped} widget value${skipped === 1 ? " was" : "s were"} skipped.` : ""}`,
+      skipped ? 6000 : 4000,
+    );
+  } catch (error) {
+    console.error("[MM H3 Presets]", error);
+    toast("error", "Could not update preset", error?.message ?? String(error), 7000);
+  } finally {
+    state.updating = false;
+  }
+}
+
 async function deleteSelectedPreset(node) {
   const state = states.get(node);
   const widget = controllerWidget(node);
   if (!state || !widget || state.deleting) return;
 
   const name = String(state.lastPreset ?? widget.value ?? "").trim();
-  if (!name || name === RELOAD_COMMAND) {
+  if (!name || name === RELOAD_COMMAND || name === EMPTY_PRESET_VALUE || !state.config?.presets?.[name]) {
     toast("warn", "No preset selected", "Select the preset to delete first.", 4000);
     return;
   }
@@ -342,8 +390,8 @@ function matrixCell(cell) {
     maxWidth: "260px",
     overflow: "hidden",
     textOverflow: "ellipsis",
-    color: cell?.source === "default" ? "var(--fg-color-muted, #999)" : "inherit",
-    fontStyle: cell?.source === "default" ? "italic" : "normal",
+    color: ["default", "implicit"].includes(cell?.source) ? "var(--fg-color-muted, #999)" : "inherit",
+    fontStyle: ["default", "implicit"].includes(cell?.source) ? "italic" : "normal",
   });
   if (!cell) {
     td.textContent = "—";
@@ -352,7 +400,12 @@ function matrixCell(cell) {
     return td;
   }
   td.textContent = matrixValue(cell.value);
-  td.title = `${td.textContent}${cell.source === "default" ? " (inherited from defaults)" : " (preset override)"}`;
+  const sourceLabel = cell.source === "default"
+    ? "inherited from defaults"
+    : cell.source === "implicit"
+      ? "implicit bypass: managed by another preset"
+      : "preset override";
+  td.title = `${td.textContent} (${sourceLabel})`;
   return td;
 }
 
@@ -526,6 +579,7 @@ app.registerExtension({
       lastPreset: widget.value,
       suppress: false,
       saving: false,
+      updating: false,
       deleting: false,
       originalCallback: widget.callback,
     };
@@ -539,6 +593,14 @@ app.registerExtension({
       { serialize: false },
     );
     saveButton.serialize = false;
+    const updateButton = node.addWidget(
+      "button",
+      "Update selected preset",
+      null,
+      async () => updateSelectedPreset(node),
+      { serialize: false },
+    );
+    updateButton.serialize = false;
     const deleteButton = node.addWidget(
       "button",
       "Delete selected preset",
@@ -562,6 +624,10 @@ app.registerExtension({
         if (value === RELOAD_COMMAND) {
           await loadConfig(node, { reapply: true });
           if (presetMatrixHost) void refreshPresetMatrix(presetMatrixHost);
+          return;
+        }
+        if (value === EMPTY_PRESET_VALUE) {
+          state.lastPreset = null;
           return;
         }
         applySelected(node, value);

@@ -5,7 +5,5 @@
     "abort_on_error": true
   },
   "defaults": [],
-  "presets": {
-    "None": []
-  }
+  "presets": {}
 }

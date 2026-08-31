@@ -53,11 +53,17 @@ class BackendTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             backend._validate_preset_name("   ")
 
+    def test_removes_legacy_empty_none_preset(self):
+        config = {"version": 1, "presets": {"None": [], "Turbo": [{"target": {"id": 1}}]}}
+        self.assertTrue(backend._remove_legacy_none_preset(config))
+        self.assertEqual(list(config["presets"]), ["Turbo"])
+        self.assertFalse(backend._remove_legacy_none_preset(config))
+
     def test_save_conflict_and_overwrite(self):
         with tempfile.TemporaryDirectory() as directory:
             preset_path = Path(directory) / "presets.json"
             preset_path.write_text(
-                json.dumps({"version": 1, "defaults": [], "presets": {"None": []}}),
+                json.dumps({"version": 1, "defaults": [], "presets": {}}),
                 encoding="utf-8",
             )
             original_path = backend.PRESETS_PATH
@@ -94,7 +100,7 @@ class BackendTests(unittest.TestCase):
             finally:
                 backend.PRESETS_PATH = original_path
 
-    def test_delete_preset_and_protect_final_preset(self):
+    def test_delete_preset_including_final_preset(self):
         with tempfile.TemporaryDirectory() as directory:
             preset_path = Path(directory) / "presets.json"
             preset_path.write_text(
@@ -120,9 +126,9 @@ class BackendTests(unittest.TestCase):
                 final = asyncio.run(
                     backend.delete_mmh3_preset(_Request({"name": "Keep"}))
                 )
-                self.assertEqual(final["status"], 400)
+                self.assertEqual(final["status"], 200)
                 saved = json.loads(preset_path.read_text(encoding="utf-8"))
-                self.assertEqual(list(saved["presets"]), ["Keep"])
+                self.assertEqual(saved["presets"], {})
             finally:
                 backend.PRESETS_PATH = original_path
 

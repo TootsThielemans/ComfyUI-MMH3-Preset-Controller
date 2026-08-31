@@ -323,6 +323,100 @@ function actionsFrom(value) {
   return [];
 }
 
+
+function nodeKey(node, rootGraph) {
+  return qualifiedNodeKey(node, rootGraph);
+}
+
+function resolvedNodesForActions(rootGraph, actions, warnings = null) {
+  const byKey = new Map();
+  for (const action of actionsFrom(actions)) {
+    if (!action || typeof action !== "object" || Array.isArray(action)) continue;
+    const selectors = Array.isArray(action.targets) ? action.targets : [action.target];
+    for (const selector of selectors) {
+      if (selector === undefined) continue;
+      const resolved = resolveTarget(rootGraph, selector);
+      if (resolved.error) {
+        if (warnings) warnings.push(resolved.error);
+        continue;
+      }
+      for (const current of resolved.nodes) {
+        byKey.set(nodeKey(current, rootGraph), current);
+      }
+    }
+  }
+  return byKey;
+}
+
+export function buildUpdatedPresetActions(config, presetName, rootGraph, draftActions = []) {
+  validateConfig(config);
+  if (!(presetName in config.presets)) {
+    throw new Error(`Preset ${JSON.stringify(presetName)} does not exist`);
+  }
+
+  const existingNodes = new Map();
+  const errors = [];
+  for (const action of actionsFrom(config.presets[presetName])) {
+    if (!action || typeof action !== "object" || Array.isArray(action)) {
+      errors.push("Stored preset contains an invalid action");
+      continue;
+    }
+    const selectors = Array.isArray(action.targets) ? action.targets : [action.target];
+    if (selectors.length === 0 || selectors[0] === undefined) {
+      errors.push("Stored preset action has no target or targets");
+      continue;
+    }
+    for (const selector of selectors) {
+      const resolved = resolveTarget(rootGraph, selector);
+      if (resolved.error) {
+        errors.push(resolved.error);
+        continue;
+      }
+      for (const current of resolved.nodes) existingNodes.set(nodeKey(current, rootGraph), current);
+    }
+  }
+  if (errors.length) {
+    throw new Error(`Cannot update ${JSON.stringify(presetName)} because stored targets no longer resolve: ${errors.join("; ")}`);
+  }
+
+  const merged = new Map();
+  const skippedConnected = [];
+  const skippedUnserializable = [];
+  for (const [key, current] of existingNodes) {
+    const captured = captureNodeAction(current);
+    merged.set(key, captured.action);
+    skippedConnected.push(...captured.skippedConnected.map((name) => `${key}:${name}`));
+    skippedUnserializable.push(...captured.skippedUnserializable.map((name) => `${key}:${name}`));
+  }
+
+  let newDraftNodes = 0;
+  for (const draft of actionsFrom(draftActions)) {
+    if (!draft || typeof draft !== "object" || Array.isArray(draft)) continue;
+    const selectors = Array.isArray(draft.targets) ? draft.targets : [draft.target];
+    for (const selector of selectors) {
+      if (selector === undefined) continue;
+      const resolved = resolveTarget(rootGraph, selector);
+      if (resolved.error) throw new Error(`Cannot merge preset draft: ${resolved.error}`);
+      for (const current of resolved.nodes) {
+        const key = nodeKey(current, rootGraph);
+        if (!merged.has(key)) newDraftNodes += 1;
+        const captured = captureNodeAction(current);
+        merged.set(key, captured.action);
+        skippedConnected.push(...captured.skippedConnected.map((name) => `${key}:${name}`));
+        skippedUnserializable.push(...captured.skippedUnserializable.map((name) => `${key}:${name}`));
+      }
+    }
+  }
+
+  return {
+    actions: [...merged.values()],
+    existingNodes: existingNodes.size,
+    newDraftNodes,
+    skippedConnected,
+    skippedUnserializable,
+  };
+}
+
 export function sortedPresetNames(config) {
   validateConfig(config);
   return Object.keys(config.presets).sort((left, right) =>
@@ -470,10 +564,39 @@ export function buildPresetMatrix(config, rootGraph) {
   );
   const effectiveByPreset = new Map();
   const rowMetadata = new Map(defaults);
+  const managedNodes = new Map();
+  const explicitNodesByPreset = new Map();
+
+  for (const presetName of presets) {
+    const explicit = resolvedNodesForActions(rootGraph, config.presets[presetName], warnings);
+    explicitNodesByPreset.set(presetName, explicit);
+    for (const [key, current] of explicit) managedNodes.set(key, current);
+  }
 
   for (const presetName of presets) {
     const effective = new Map();
     for (const [key, cell] of defaults) effective.set(key, { ...cell });
+
+    const explicitNodes = explicitNodesByPreset.get(presetName) ?? new Map();
+    for (const [managedKey, current] of managedNodes) {
+      if (explicitNodes.has(managedKey)) continue;
+      const graph = ownerGraph(current, rootGraph);
+      const graphPath = (pathByGraph.get(graph) ?? [graphId(graph) ?? "Root"]).join(" › ");
+      const fieldKey = "mode";
+      const key = assignmentKey(graphPath, current, fieldKey);
+      const cell = {
+        graphPath,
+        nodeLabel: summaryNodeLabel(current),
+        nodeId: current.id,
+        field: "mode",
+        fieldKey,
+        value: "bypass",
+        source: "implicit",
+      };
+      effective.set(key, cell);
+      rowMetadata.set(key, cell);
+    }
+
     const overrides = collectSummaryAssignments(
       rootGraph,
       config.presets[presetName],
@@ -526,7 +649,6 @@ export function validateConfig(config) {
     throw new Error('presets.json needs a "presets" object');
   }
   const names = Object.keys(config.presets);
-  if (names.length === 0) throw new Error("At least one preset is required");
   for (const name of names) {
     const spec = config.presets[name];
     if (!Array.isArray(spec) && !Array.isArray(spec?.actions)) {
@@ -552,78 +674,93 @@ export function applyPreset(config, presetName, context) {
     warnings: [],
     aborted: false,
   };
-  const actions = [
-    ...actionsFrom(config.defaults),
-    ...actionsFrom(config.presets[presetName]),
-  ];
+  const defaultActions = actionsFrom(config.defaults);
+  const selectedActions = actionsFrom(config.presets[presetName]);
   const pendingWidgets = [];
   const pendingModes = new Map();
 
-  // Resolve and validate the complete preset before mutating the graph. This
-  // prevents a stale node ID or renamed widget from leaving the canvas in a
-  // partially applied configuration.
-  for (let index = 0; index < actions.length; index += 1) {
-    const action = actions[index];
-    if (!action || typeof action !== "object" || Array.isArray(action)) {
-      result.errors.push(`Action ${index + 1} is not an object`);
-      continue;
-    }
-    if (action.target === undefined && !Array.isArray(action.targets)) {
-      result.errors.push(`Action ${index + 1} has no target or targets`);
-      continue;
-    }
+  const selectedNodes = resolvedNodesForActions(context.graph, selectedActions);
+  const managedNodes = new Map();
+  for (const [name, spec] of Object.entries(config.presets)) {
+    const warnings = name === presetName ? null : result.warnings;
+    const resolved = resolvedNodesForActions(context.graph, spec, warnings);
+    for (const [key, current] of resolved) managedNodes.set(key, current);
+  }
 
-    const nodes = resolveActionNodes(context.graph, action, result);
-    for (const node of nodes) {
-      let requestedMode = action.mode;
-      if (requestedMode === undefined && action.bypass !== undefined) {
-        requestedMode = action.bypass ? "bypass" : "active";
+  let actionNumber = 0;
+  function preflightActions(actions) {
+    for (const action of actions) {
+      actionNumber += 1;
+      if (!action || typeof action !== "object" || Array.isArray(action)) {
+        result.errors.push(`Action ${actionNumber} is not an object`);
+        continue;
       }
-      if (requestedMode !== undefined) {
-        try {
-          const mode = parseMode(requestedMode);
-          pendingModes.set(node, mode);
-        } catch (error) {
-          result.errors.push(`Node ${node.id}: ${error?.message ?? error}`);
+      if (action.target === undefined && !Array.isArray(action.targets)) {
+        result.errors.push(`Action ${actionNumber} has no target or targets`);
+        continue;
+      }
+
+      const nodes = resolveActionNodes(context.graph, action, result);
+      for (const node of nodes) {
+        let requestedMode = action.mode;
+        if (requestedMode === undefined && action.bypass !== undefined) {
+          requestedMode = action.bypass ? "bypass" : "active";
         }
-      }
-
-      if (action.widgets && typeof action.widgets === "object") {
-        for (const [name, value] of Object.entries(action.widgets)) {
-          const widget = (node.widgets ?? []).find((candidate) => candidate?.name === name);
-          if (!widget) {
-            result.errors.push(`Node ${node.id} has no widget named ${JSON.stringify(name)}`);
-            continue;
+        if (requestedMode !== undefined) {
+          try {
+            pendingModes.set(node, parseMode(requestedMode));
+          } catch (error) {
+            result.errors.push(`Node ${node.id}: ${error?.message ?? error}`);
           }
-          if (connectedWidgetNames(node).has(widget.name)) {
-            result.errors.push(
-              `Node ${node.id} widget ${JSON.stringify(widget.name)} is connected; target its upstream Primitive/value node instead`,
-            );
-            continue;
-          }
-          pendingWidgets.push({ node, widget, value });
         }
-      }
 
-      if (action.widget_indices && typeof action.widget_indices === "object") {
-        for (const [rawIndex, value] of Object.entries(action.widget_indices)) {
-          const widgetIndex = Number(rawIndex);
-          const widget = (node.widgets ?? [])[widgetIndex];
-          if (!widget) {
-            result.errors.push(`Node ${node.id} has no widget at index ${rawIndex}`);
-            continue;
+        if (action.widgets && typeof action.widgets === "object") {
+          for (const [name, value] of Object.entries(action.widgets)) {
+            const widget = (node.widgets ?? []).find((candidate) => candidate?.name === name);
+            if (!widget) {
+              result.errors.push(`Node ${node.id} has no widget named ${JSON.stringify(name)}`);
+              continue;
+            }
+            if (connectedWidgetNames(node).has(widget.name)) {
+              result.errors.push(
+                `Node ${node.id} widget ${JSON.stringify(widget.name)} is connected; target its upstream Primitive/value node instead`,
+              );
+              continue;
+            }
+            pendingWidgets.push({ node, widget, value });
           }
-          if (connectedWidgetNames(node).has(widget.name)) {
-            result.errors.push(
-              `Node ${node.id} widget ${JSON.stringify(widget.name)} is connected; target its upstream Primitive/value node instead`,
-            );
-            continue;
+        }
+
+        if (action.widget_indices && typeof action.widget_indices === "object") {
+          for (const [rawIndex, value] of Object.entries(action.widget_indices)) {
+            const widgetIndex = Number(rawIndex);
+            const widget = (node.widgets ?? [])[widgetIndex];
+            if (!widget) {
+              result.errors.push(`Node ${node.id} has no widget at index ${rawIndex}`);
+              continue;
+            }
+            if (connectedWidgetNames(node).has(widget.name)) {
+              result.errors.push(
+                `Node ${node.id} widget ${JSON.stringify(widget.name)} is connected; target its upstream Primitive/value node instead`,
+              );
+              continue;
+            }
+            pendingWidgets.push({ node, widget, value });
           }
-          pendingWidgets.push({ node, widget, value });
         }
       }
     }
   }
+
+  // Deterministic mode precedence:
+  // 1. shared defaults
+  // 2. implicit bypass for preset-managed nodes absent from the selected preset
+  // 3. explicit selected-preset modes
+  preflightActions(defaultActions);
+  for (const [key, current] of managedNodes) {
+    if (!selectedNodes.has(key)) pendingModes.set(current, 4);
+  }
+  preflightActions(selectedActions);
 
   if (result.errors.length > 0 && config.options?.abort_on_error !== false) {
     result.aborted = true;
@@ -634,14 +771,14 @@ export function applyPreset(config, presetName, context) {
     setWidgetValue(node, widget, value, context, result);
   }
 
-  // Widget callbacks can rebuild or synchronize node state. Modes therefore
-  // must be the final mutation, with the last defaults/preset action winning.
+  // Widget callbacks can rebuild or synchronize node state. Modes are therefore
+  // the final mutation, with the precedence above already collapsed into the
+  // pendingModes map.
   for (const [node, mode] of pendingModes) {
     applyNodeMode(node, mode, context, result);
   }
 
   finishGraphChanges(context, result);
-
   return result;
 }
 

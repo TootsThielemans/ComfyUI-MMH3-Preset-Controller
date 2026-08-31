@@ -1,32 +1,20 @@
 # ComfyUI MM-H3 Preset Controller
 
-I built this after pulling my hair out trying to compare MiniMax H3 Turbo LoRA
-setups. Changing LoRAs was rarely just a matter of changing one strength: I was
-also juggling loader branches, bypass states, attention patches, shift and
-spectrum settings, samplers, schedulers, step splits, and upscaler choices.
+Save a group of ComfyUI node settings under one name and switch the whole group from one controller node.
 
-This gives all of those permutations one name and one dropdown.
+A preset can store widget values and real ComfyUI node modes (`active`, `bypass`, or `never`). Presets can include nodes from the root workflow and nested subgraphs.
 
-Select the nodes that matter, add their current settings to a preset draft, and
-save it from the controller node. Choosing that preset later restores the saved
-widget values and the real ComfyUI node modes (`active`, `bypass`, or `never`).
-The draft can include nodes from the outer workflow and from multiple nested
-subgraphs.
+The node was built for MiniMax H3 workflows, but the preset system is not model-specific.
 
-I made it for MM H3, but the preset machinery is not model-specific. It can be a
-useful starting point anywhere one configuration needs to change several
-unrelated nodes at once.
+## Main controls
 
-## What it includes
+- **Preset** — select and apply a saved preset.
+- **Save draft as preset** — create a new preset from the current draft.
+- **Update selected preset** — recapture the current state of the selected preset and add any new draft nodes.
+- **Delete selected preset** — remove the selected preset.
+- **Preset Matrix** — compare saved settings across presets in the bottom panel.
 
-- one controller node with a preset dropdown;
-- save, overwrite, reload, and delete controls on the node itself;
-- arbitrary widget values plus actual active/bypass/never node states;
-- one preset assembled across the root graph and multiple subgraphs;
-- a read-only **Preset Matrix** for comparing every saved permutation;
-- optional defaults that run before every preset;
-- all-or-nothing validation before the graph is changed; and
-- no extra Python packages.
+If no presets exist, the dropdown shows **No presets saved**. That entry does nothing to the workflow and disappears after the first preset is created.
 
 ## Installation
 
@@ -36,7 +24,7 @@ From your ComfyUI `custom_nodes` directory:
 git clone https://github.com/TootsThielemans/ComfyUI-MMH3-Preset-Controller.git
 ```
 
-Or use **Code > Download ZIP** on GitHub and extract the repository folder into:
+Or download the repository ZIP and extract it into:
 
 ```text
 ComfyUI/custom_nodes/
@@ -44,187 +32,155 @@ ComfyUI/custom_nodes/
 
 Restart ComfyUI, then add **MiniMax H3 > H3 Preset Controller**.
 
-## Quick start
+## Create a preset
 
-1. Put the workflow into the exact configuration you want to remember.
-2. Ctrl-click the nodes whose values or bypass states belong to that setup.
-3. Right-click one selected node and choose **MM H3 presets > Add selected nodes
-   to preset draft**.
-4. If the setup includes nodes inside subgraphs, enter each subgraph, select its
-   relevant nodes, and use the same command. They are added to the same draft.
-5. Return to the **H3 Preset Controller**, enter a **New preset name**, and click
-   **Save draft as preset**.
-6. Choose the new name from the **Preset** dropdown whenever you want to restore
-   that configuration.
+1. Put the workflow into the state you want to save.
+2. Select the nodes that belong to the preset.
+3. Right-click a selected node and choose **MM H3 presets > Add selected nodes to preset draft**.
+4. Repeat inside any subgraphs that contain nodes for the same preset.
+5. Enter a **New preset name** on the controller.
+6. Click **Save draft as preset**.
 
-Saving through the controller writes the preset, clears the draft and name
-field, refreshes the dropdown, and selects the new preset. No hand-editing JSON
-or restarting ComfyUI is required. If the name already exists, the controller
-asks before replacing it.
+The preset is saved immediately, selected in the dropdown, and the draft is cleared.
 
-To remove a preset, select it and click **Delete selected preset**.
+Selecting a preset later applies its saved widget values and node modes to the live workflow.
 
-> **Copy preset draft (N nodes)** only exports the draft to the clipboard for
-> backup or manual editing. You do not need to copy it before using **Save draft
-> as preset**.
+## Update a preset
 
-## Presets across subgraphs
+The dropdown also shows which preset is currently selected or was last applied. It does not mean the live graph still exactly matches the saved state after you edit it.
 
-ComfyUI only lets you select nodes in the graph level currently open on the
-canvas. The preset draft works around that without requiring cross-level
-selection:
+To update a preset:
 
-1. add the relevant nodes from the root graph;
-2. enter a subgraph and add the relevant internal nodes;
-3. repeat for any other subgraphs; and
-4. save the combined draft from the controller.
+1. Select the preset.
+2. Change any nodes already in that preset.
+3. If needed, add new nodes to the draft with **Add selected nodes to preset draft**.
+4. Click **Update selected preset**.
+5. Confirm the update.
 
-Internally, subgraph nodes are identified by both the subgraph UUID and their
-local node ID, because the same local ID can exist in two different subgraphs.
+The update:
+
+- recaptures every node already stored in the preset;
+- adds new draft nodes;
+- replaces duplicate targets instead of creating duplicates;
+- keeps existing preset members;
+- saves the result; and
+- clears the draft after success.
+
+You do not need to rebuild the preset from memory.
+
+If an existing stored node was deleted or replaced and no longer resolves, the update stops instead of silently removing it. Removing individual nodes from a preset is not currently supported.
+
+## How older presets handle new nodes
+
+A node becomes **preset-managed** after it appears in any preset.
+
+When you apply a preset:
+
+- nodes stored in that preset get their saved values and modes;
+- preset-managed nodes missing from that preset are automatically bypassed;
+- nodes that have never appeared in any preset are left alone.
+
+Example:
+
+- Preset A is created.
+- Later, node X is added to the workflow and saved in Preset B.
+- Node Y is also added, but is never saved in any preset.
+
+Applying Preset A now bypasses X automatically. Y is untouched.
+
+This keeps older presets safe as the workflow grows without rewriting their saved JSON.
+
+## Subgraphs
+
+A preset draft can collect nodes from multiple graph levels.
+
+Add the root-level nodes first, enter a subgraph and add its nodes, then repeat for other subgraphs before saving.
+
+Subgraph targets store both the subgraph ID and the local node ID, so identical local IDs in different subgraphs do not collide.
 
 ## Preset Matrix
 
-The extension adds a collapsible **Preset Matrix** tab to ComfyUI's normal bottom
-panel. It is generated from the current workflow and `presets.json`; there is no
-second config file and nothing extra to install.
+Open **Preset Matrix** from ComfyUI's bottom panel to compare presets.
 
-The matrix:
+The matrix shows:
 
-- groups fields under `Root` and readable nested-subgraph paths;
-- shows node modes and widget values as separate rows;
-- shows inherited defaults separately from explicit preset overrides;
-- sorts preset names naturally, so `6 step` comes before `10 step`;
-- defaults to differences-only, with an option to show every touched field; and
-- reports missing or invalid targets without changing the graph.
+- root and subgraph paths;
+- node modes and widget values;
+- shared defaults;
+- implicit bypasses;
+- explicit preset values; and
+- unresolved target warnings.
 
-Use the panel's **Refresh** button after changing graph titles, subgraphs, or
-preset mappings while it is open.
+It defaults to showing differences only. Use **Refresh** after changing graph titles, subgraphs, or preset mappings while the panel is open.
 
-## What is actually saved
+## What is saved
 
-For each selected node, the helper records:
+For each selected node, the extension stores:
 
-- its workflow node ID and node type;
-- its current serializable widget values; and
-- whether it is active, bypassed, or set to never execute.
+- workflow node ID;
+- node type;
+- serializable widget values; and
+- node mode.
 
-Moving or renaming the same node is safe because its ID does not change. Cloning
-or replacing a node creates a new ID, so add the replacement node and save the
-preset again. The saved node type acts as a fingerprint so an accidentally
-reused ID cannot silently change the wrong kind of node.
+Moving or renaming the same node is safe because its ID stays the same. Cloning or replacing a node creates a new ID.
 
-### Values supplied through links
+### Linked widget values
 
-When a widget is converted to an input and connected, the incoming link—not the
-hidden widget value—controls the node. The preset helper therefore skips that
-widget. Add the upstream `Primitive`, dropdown, or other value-producing node to
-the preset instead.
+If a widget has been converted to an input and is controlled by a link, the upstream node controls the value. The preset helper skips the hidden widget value.
 
-For example, if sampler `steps` comes from a Primitive INT, add the Primitive INT
-rather than the sampler's hidden `steps` widget.
+Add the upstream Primitive, dropdown, or other value-producing node to the preset instead.
 
-## Avoiding settings leaking between LoRAs
+## Shared defaults
 
-The optional `defaults` list runs before every selected preset. A useful pattern
-is to bypass every mutually exclusive LoRA or patch branch in `defaults`, then
-let each named preset activate only the branch it needs.
+`defaults` are optional settings applied before every preset. They remain useful for values that should always be reset before a preset is applied.
 
-```json
-{
-  "version": 1,
-  "options": {
-    "apply_on_load": false,
-    "abort_on_error": true
-  },
-  "defaults": [
-    { "target": { "id": 201 }, "mode": "bypass" },
-    { "target": { "id": 202 }, "mode": "bypass" }
-  ],
-  "presets": {
-    "Turbo/10 step": [
-      {
-        "target": { "id": 201 },
-        "mode": "active",
-        "widgets": { "strength_model": 1.0 }
-      },
-      {
-        "target": { "id": 210 },
-        "widgets": { "scheduler": "simple", "steps": 10 }
-      }
-    ]
-  }
-}
+For node modes, the order is:
+
+1. shared defaults;
+2. implicit bypass for managed nodes missing from the selected preset;
+3. explicit settings from the selected preset.
+
+The selected preset therefore wins last.
+
+Most users do not need to edit `presets.json` manually.
+
+## Preset storage
+
+The live preset file is:
+
+```text
+web/presets.json
 ```
 
-You normally do not need to write these entries yourself—the right-click helper
-uses the real IDs, types, and widget names from your workflow.
+It is created from `web/presets.default.json` on first startup and is ignored by Git, so `git pull` does not overwrite your presets.
 
-Preset names use case-insensitive natural sorting. You can simulate simple
-folders with names such as `Turbo/6 step`, `Turbo/10 step`, and `Quality/12 step`.
-The `/` is just part of the name; there is no folder structure to maintain.
+Older releases created an empty preset named `None`. This version removes that legacy empty entry on startup. It is not treated as a preset and does not bypass managed nodes.
 
-## Advanced targets
-
-The normal right-click workflow stores a node ID plus type and is the most
-reliable option for one master workflow:
-
-```json
-{ "target": { "id": 41, "type": "LoraLoaderModelOnly" } }
-```
-
-An internal subgraph node also includes its graph ID:
-
-```json
-{
-  "target": {
-    "graph_id": "3d534d5b-6861-49db-ae31-a057cba1862d",
-    "id": 41,
-    "type": "LoraLoaderModelOnly"
-  }
-}
-```
-
-Manual configs can instead use a unique visible title, `Node name for S&R`, node
-type, or recursive type selector:
-
-```json
-{ "target": { "title": "Stage 1 Scheduler" } }
-{ "target": { "search_name": "H3_STAGE_1_STEPS" } }
-{ "target": { "type": "LoraLoaderModelOnly", "index": 0 } }
-{ "target": { "type": "SomePatchNode", "recursive": true, "all": true } }
-```
-
-Ambiguous matches are rejected instead of guessed.
-
-## Preset storage and updates
-
-On first startup, the extension creates `web/presets.json` from
-`web/presets.default.json`. Your live `presets.json` is ignored by Git and is not
-included in release ZIPs, so an ordinary `git pull` will not overwrite it.
-
-The presets target node IDs in a particular workflow, so back up both that
-workflow and `presets.json` if you move the setup to another machine.
+Presets target nodes in a particular workflow. Back up both the workflow and `presets.json` when moving the setup to another machine.
 
 ## Troubleshooting
 
-- **A preset does not change anything:** it was probably saved from another
-  workflow, or the target node was replaced and now has a different ID.
-- **A linked value does not change:** add the upstream value-producing node to
-  the preset.
-- **Application aborts before changing the graph:** this is intentional. With
-  `abort_on_error: true`, one missing node, wrong type, missing/linked widget, or
-  invalid mode cancels the whole preset instead of leaving a half-applied setup.
-- **The JSON will not reload:** `presets.json` must use double quotes and cannot
-  contain comments or trailing commas.
-- **A job uses the old settings:** already-queued jobs keep the graph snapshot
-  they were queued with. Apply the preset before adding the next job.
+- **A preset does not change anything** — the target node may have been replaced, or the preset may belong to another workflow.
+- **A linked value does not change** — add the upstream value-producing node to the preset.
+- **Preset application aborts** — with `abort_on_error: true`, a missing target, wrong node type, missing or linked widget, or invalid mode stops the whole apply before graph changes are made.
+- **A queued job uses old settings** — queued jobs keep the graph snapshot from when they were queued. Apply the preset before adding the next job.
+- **`presets.json` will not reload** — it must be valid JSON with double quotes and no comments or trailing commas.
 
-## Why this uses a frontend extension
+## Technical details
 
-ComfyUI bypass is live graph/UI state. A normal backend node can output numbers
-and strings, but it cannot make another graph node truly bypass itself for the
-same queued prompt. This extension changes the live node mode and widget values;
-the normal queue process then serializes that graph.
+Preset-managed targets are calculated dynamically as the union of targets used across saved presets.
+
+For selected preset `P`:
+
+```text
+implicit bypass targets = all managed targets - targets explicitly stored in P
+```
+
+Historical presets are not expanded when a new managed node appears.
+
+Target matching supports exact node IDs and graph-qualified subgraph IDs. Manual configs can also use titles, `Node name for S&R`, types, indices, and recursive selectors. Ambiguous matches are rejected instead of guessed.
+
+ComfyUI bypass is frontend graph state, so the extension applies modes and widget values in the browser before the normal queue process serializes the workflow.
 
 ## Development
 
@@ -240,6 +196,4 @@ Backend tests:
 python -m unittest discover -s tests -p "test_*.py"
 ```
 
-Released under the [MIT License](LICENSE). If this is useful, feel free to fork
-it and take the idea further. I do not have unlimited development time, but I am
-happy to look at clear bug reports and practical improvements.
+Released under the [MIT License](LICENSE).

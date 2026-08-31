@@ -46,9 +46,23 @@ def _atomic_write_json(path, data):
         raise
 
 
+def _remove_legacy_none_preset(config):
+    """Remove the empty sentinel preset used by releases before 2026-08-31."""
+    presets = config.get("presets") if isinstance(config, dict) else None
+    if isinstance(presets, dict) and presets.get("None") == []:
+        del presets["None"]
+        return True
+    return False
+
+
 if not PRESETS_PATH.exists():
     with DEFAULT_PRESETS_PATH.open("r", encoding="utf-8") as _default_handle:
         _atomic_write_json(PRESETS_PATH, json.load(_default_handle))
+else:
+    with PRESETS_PATH.open("r", encoding="utf-8") as _preset_handle:
+        _existing_config = json.load(_preset_handle)
+    if _remove_legacy_none_preset(_existing_config):
+        _atomic_write_json(PRESETS_PATH, _existing_config)
 
 
 @PromptServer.instance.routes.post("/mmh3_preset_controller/presets")
@@ -113,9 +127,6 @@ async def delete_mmh3_preset(request):
                     },
                     status=404,
                 )
-            if len(presets) == 1:
-                raise ValueError("The final remaining preset cannot be deleted")
-
             del presets[name]
             _atomic_write_json(PRESETS_PATH, config)
 
@@ -139,7 +150,7 @@ class MMH3PresetController:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "preset": (["None"], {"default": "None"}),
+                "preset": (["No presets saved"], {"default": "No presets saved"}),
                 "new_preset_name": (
                     "STRING",
                     {
