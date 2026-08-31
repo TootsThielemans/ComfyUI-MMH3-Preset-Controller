@@ -33,7 +33,7 @@ unrelated nodes at once.
 From your ComfyUI `custom_nodes` directory:
 
 ```bash
-git clone https://github.com/PlagueKind/ComfyUI-MMH3-Preset-Controller.git
+git clone https://github.com/TootsThielemans/ComfyUI-MMH3-Preset-Controller.git
 ```
 
 Or use **Code > Download ZIP** on GitHub and extract the repository folder into:
