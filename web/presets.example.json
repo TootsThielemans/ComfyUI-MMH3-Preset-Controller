@@ -1,0 +1,82 @@
+{
+  "version": 1,
+  "options": {
+    "apply_on_load": false,
+    "abort_on_error": true
+  },
+  "defaults": [
+    {
+      "target": {
+        "id": 201
+      },
+      "mode": "bypass"
+    },
+    {
+      "target": {
+        "id": 202
+      },
+      "mode": "bypass"
+    }
+  ],
+  "presets": {
+    "Turbo v4 - 10 step baseline": [
+      {
+        "target": {
+          "id": 201
+        },
+        "mode": "active",
+        "widgets": {
+          "strength_model": 1.0
+        }
+      },
+      {
+        "target": {
+          "id": 210
+        },
+        "mode": "active",
+        "widgets": {
+          "scheduler": "simple",
+          "steps": 10
+        }
+      },
+      {
+        "target": {
+          "id": 211
+        },
+        "widgets": {
+          "sampler_name": "euler"
+        }
+      }
+    ],
+    "Dareties - 6+3 - strength 0.70": [
+      {
+        "target": {
+          "id": 202
+        },
+        "mode": "active",
+        "widgets": {
+          "strength_model": 0.7
+        }
+      },
+      {
+        "target": {
+          "id": 210
+        },
+        "mode": "active",
+        "widgets": {
+          "scheduler": "sgm_uniform",
+          "steps": 8
+        }
+      },
+      {
+        "target": {
+          "id": 212
+        },
+        "widgets": {
+          "high_steps": 6,
+          "low_steps": 3
+        }
+      }
+    ]
+  }
+}

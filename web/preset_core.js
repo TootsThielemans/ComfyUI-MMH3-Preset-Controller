@@ -1,0 +1,693 @@
+const MODE_NAMES = new Map([
+  ["active", 0],
+  ["always", 0],
+  ["enable", 0],
+  ["enabled", 0],
+  ["on", 0],
+  ["never", 2],
+  ["mute", 2],
+  ["muted", 2],
+  ["bypass", 4],
+  ["disable", 4],
+  ["disabled", 4],
+  ["off", 4],
+]);
+
+export function modeName(mode) {
+  if (Number(mode) === 4) return "bypass";
+  if (Number(mode) === 2) return "never";
+  return "active";
+}
+
+export function parseMode(value) {
+  if (value === undefined || value === null) return null;
+  if ([0, 2, 4].includes(Number(value))) return Number(value);
+  const parsed = MODE_NAMES.get(String(value).trim().toLowerCase());
+  if (parsed === undefined) {
+    throw new Error(`Unknown node mode: ${JSON.stringify(value)}`);
+  }
+  return parsed;
+}
+
+function graphNodes(graph) {
+  if (Array.isArray(graph?.nodes)) return graph.nodes;
+  if (Array.isArray(graph?._nodes)) return graph._nodes;
+  return [];
+}
+
+function graphId(graph) {
+  const value = graph?.id;
+  return value === undefined || value === null || value === "" ? null : String(value);
+}
+
+function ownerGraph(node, rootGraph) {
+  return node?.graph ?? rootGraph ?? null;
+}
+
+function qualifiedNodeKey(node, rootGraph) {
+  return `${graphId(ownerGraph(node, rootGraph)) ?? "root"}:${node.id}`;
+}
+
+function graphEntries(rootGraph, recursive = false) {
+  const entries = [];
+  const visited = new Set();
+
+  function walk(graph) {
+    if (!graph || visited.has(graph)) return;
+    visited.add(graph);
+    for (const node of graphNodes(graph)) {
+      entries.push({ node, graph });
+      if (recursive && node?.subgraph) walk(node.subgraph);
+    }
+  }
+
+  walk(rootGraph);
+  return entries;
+}
+
+function byId(a, b) {
+  const an = Number(a?.id);
+  const bn = Number(b?.id);
+  if (Number.isFinite(an) && Number.isFinite(bn)) return an - bn;
+  return String(a?.id).localeCompare(String(b?.id));
+}
+
+function nodeType(node) {
+  return node?.type ?? node?.comfyClass;
+}
+
+function searchName(node) {
+  return node?.properties?.["Node name for S&R"];
+}
+
+function propertyMatches(node, expected) {
+  if (!expected || typeof expected !== "object" || Array.isArray(expected)) {
+    return true;
+  }
+  return Object.entries(expected).every(
+    ([key, value]) => node?.properties?.[key] === value,
+  );
+}
+
+function selectObjectTarget(rootGraph, selector) {
+  const requestedGraphId = selector.graph_id ?? selector.graph;
+  const recursive = selector.recursive === true || requestedGraphId !== undefined;
+  let entries = graphEntries(rootGraph, recursive);
+
+  if (selector.locator !== undefined) {
+    const locator = String(selector.locator);
+    entries = entries.filter(({ node, graph }) => {
+      const owner = graphId(graph);
+      const nodeLocator = owner ? `${owner}:${node.id}` : String(node.id);
+      return nodeLocator === locator;
+    });
+  }
+
+  if (requestedGraphId !== undefined && requestedGraphId !== "*") {
+    entries = entries.filter(({ graph }) => graphId(graph) === String(requestedGraphId));
+  }
+
+  let matches = entries.map(({ node }) => node).filter((node) => {
+    if (selector.id !== undefined && String(node.id) !== String(selector.id)) return false;
+    if (selector.title !== undefined && node.title !== selector.title) return false;
+    if (selector.search_name !== undefined && searchName(node) !== selector.search_name) return false;
+    if (
+      selector.type !== undefined &&
+      nodeType(node) !== selector.type &&
+      node.comfyClass !== selector.type
+    ) {
+      return false;
+    }
+    if (!propertyMatches(node, selector.properties)) return false;
+    return true;
+  });
+
+  matches.sort(byId);
+  if (selector.index !== undefined) {
+    const selected = matches[Number(selector.index)];
+    matches = selected ? [selected] : [];
+  }
+
+  if (!selector.all && matches.length > 1) {
+    return {
+      nodes: [],
+      error: `Target ${JSON.stringify(selector)} matched ${matches.length} nodes; add an id, index, or all:true`,
+    };
+  }
+  if (matches.length === 0) {
+    return { nodes: [], error: `Target ${JSON.stringify(selector)} matched no nodes` };
+  }
+  return { nodes: matches, error: null };
+}
+
+export function resolveTarget(graph, target) {
+  const nodes = graphNodes(graph);
+
+  if (typeof target === "number") {
+    return selectObjectTarget(graph, { id: target });
+  }
+
+  if (target && typeof target === "object" && !Array.isArray(target)) {
+    return selectObjectTarget(graph, target);
+  }
+
+  if (typeof target !== "string" || !target.trim()) {
+    return { nodes: [], error: `Invalid target: ${JSON.stringify(target)}` };
+  }
+
+  const key = target.trim();
+  const tiers = [
+    nodes.filter((node) => node.title === key),
+    nodes.filter((node) => searchName(node) === key),
+    nodes.filter((node) => nodeType(node) === key || node.comfyClass === key),
+  ];
+  const matches = tiers.find((tier) => tier.length > 0) ?? [];
+
+  if (matches.length === 0) {
+    return { nodes: [], error: `Target ${JSON.stringify(key)} matched no nodes` };
+  }
+  if (matches.length > 1) {
+    return {
+      nodes: [],
+      error: `Target ${JSON.stringify(key)} matched ${matches.length} nodes; use {"id": ...} for an exact target`,
+    };
+  }
+  return { nodes: matches, error: null };
+}
+
+function connectedWidgetNames(node) {
+  const names = new Set();
+  for (const input of node?.inputs ?? []) {
+    if (input?.link === null || input?.link === undefined) continue;
+    const name = input?.widget?.name ?? input?.name;
+    if (name) names.add(name);
+  }
+  return names;
+}
+
+function sameValue(left, right) {
+  if (Object.is(left, right)) return true;
+  if (left && right && typeof left === "object" && typeof right === "object") {
+    try {
+      return JSON.stringify(left) === JSON.stringify(right);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function beginGraphChange(node, context, result) {
+  const graph = ownerGraph(node, context.graph);
+  if (!graph || result.changedGraphs.has(graph)) return;
+  graph.beforeChange?.(node);
+  result.changedGraphs.add(graph);
+}
+
+function setWidgetValue(node, widget, value, context, result) {
+  if (!widget) return;
+  if (connectedWidgetNames(node).has(widget.name)) {
+    result.errors.push(
+      `Node ${node.id} widget ${JSON.stringify(widget.name)} is connected; target its upstream Primitive/value node instead`,
+    );
+    return;
+  }
+  if (sameValue(widget.value, value)) return;
+
+  beginGraphChange(node, context, result);
+  widget.value = value;
+  result.changedWidgets += 1;
+  result.changedNodeIds.add(qualifiedNodeKey(node, context.graph));
+
+  if (typeof widget.callback === "function") {
+    try {
+      widget.callback.call(
+        widget,
+        value,
+        context.canvas,
+        node,
+        context.canvas?.graph_mouse,
+        undefined,
+      );
+    } catch (error) {
+      result.warnings.push(
+        `Node ${node.id} widget ${JSON.stringify(widget.name)} changed, but its callback failed: ${error?.message ?? error}`,
+      );
+    }
+  }
+}
+
+function resolveActionNodes(graph, action, result) {
+  const selectors = Array.isArray(action.targets) ? action.targets : [action.target];
+  const found = [];
+  const seen = new Set();
+
+  for (const selector of selectors) {
+    const resolved = resolveTarget(graph, selector);
+    if (resolved.error) {
+      result.errors.push(resolved.error);
+      continue;
+    }
+    for (const node of resolved.nodes) {
+      const key = qualifiedNodeKey(node, graph);
+      if (!seen.has(key)) {
+        seen.add(key);
+        found.push(node);
+      }
+    }
+  }
+  return found;
+}
+
+function applyNodeMode(node, mode, context, result) {
+  if (Number(node.mode ?? 0) === mode) return;
+
+  beginGraphChange(node, context, result);
+  let changeModeError = null;
+  if (typeof node.changeMode === "function") {
+    try {
+      node.changeMode(mode);
+    } catch (error) {
+      changeModeError = error;
+    }
+  }
+
+  // Current LiteGraph rejects BYPASS (4) in changeMode(), even though ComfyUI
+  // serializes and executes mode 4. Verify the result and assign the mode
+  // directly when that API leaves it unchanged.
+  if (Number(node.mode ?? 0) !== mode) {
+    try {
+      node.mode = mode;
+    } catch (error) {
+      result.errors.push(
+        `Node ${node.id}: could not set mode ${mode}: ${error?.message ?? error}`,
+      );
+      return;
+    }
+  }
+
+  if (Number(node.mode ?? 0) !== mode) {
+    result.errors.push(`Node ${node.id}: requested mode ${mode} did not stick`);
+    return;
+  }
+  if (changeModeError) {
+    result.warnings.push(
+      `Node ${node.id}: changeMode failed, so the mode was assigned directly: ${changeModeError?.message ?? changeModeError}`,
+    );
+  }
+  result.changedModes += 1;
+  result.changedNodeIds.add(qualifiedNodeKey(node, context.graph));
+}
+
+function finishGraphChanges(context, result) {
+  for (const graph of result.changedGraphs) {
+    if (Number.isFinite(graph?._version)) graph._version += 1;
+    graph.afterChange?.();
+    graph.change?.();
+    graph.setDirtyCanvas?.(true, true);
+  }
+
+  // An internal graph owns its nodes, but the root graph owns prompt
+  // serialization. Make sure both layers observe an internal change.
+  if (result.changedGraphs.size > 0 && context.graph && !result.changedGraphs.has(context.graph)) {
+    if (Number.isFinite(context.graph._version)) context.graph._version += 1;
+    context.graph.change?.();
+    context.graph.setDirtyCanvas?.(true, true);
+  }
+  context.canvas?.setDirty?.(true, true);
+}
+
+function actionsFrom(value) {
+  if (Array.isArray(value)) return value;
+  if (value && Array.isArray(value.actions)) return value.actions;
+  return [];
+}
+
+export function sortedPresetNames(config) {
+  validateConfig(config);
+  return Object.keys(config.presets).sort((left, right) =>
+    left.localeCompare(right, undefined, { numeric: true, sensitivity: "base" }),
+  );
+}
+
+function graphBreadcrumbMap(rootGraph) {
+  const paths = new Map();
+  const visited = new Set();
+
+  function walk(graph, path) {
+    if (!graph || visited.has(graph)) return;
+    visited.add(graph);
+    paths.set(graph, path);
+    for (const current of graphNodes(graph)) {
+      if (!current?.subgraph) continue;
+      const label = String(
+        current.title ?? searchName(current) ?? nodeType(current) ?? `Node ${current.id}`,
+      );
+      walk(current.subgraph, [...path, label]);
+    }
+  }
+
+  walk(rootGraph, ["Root"]);
+  return paths;
+}
+
+function summaryNodeLabel(node) {
+  const title = String(node?.title ?? "").trim();
+  const type = String(nodeType(node) ?? "").trim();
+  if (title && title !== type) return `${title} (${type || `#${node.id}`})`;
+  return title || type || `Node ${node?.id ?? "?"}`;
+}
+
+function assignmentKey(graphPath, node, fieldKey) {
+  return `${graphPath}\u0000${node?.id}\u0000${fieldKey}`;
+}
+
+function collectSummaryAssignments(rootGraph, actions, source, warnings, pathByGraph) {
+  const assignments = new Map();
+
+  for (const action of actionsFrom(actions)) {
+    const selectors = Array.isArray(action?.targets) ? action.targets : [action?.target];
+    const matched = [];
+    const seen = new Set();
+
+    for (const selector of selectors) {
+      const resolved = resolveTarget(rootGraph, selector);
+      if (resolved.error) {
+        warnings.push(resolved.error);
+        continue;
+      }
+      for (const current of resolved.nodes) {
+        const graph = ownerGraph(current, rootGraph);
+        const key = `${graphId(graph) ?? "root"}:${current.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        matched.push(current);
+      }
+    }
+
+    for (const current of matched) {
+      const graph = ownerGraph(current, rootGraph);
+      const graphPath = (pathByGraph.get(graph) ?? [graphId(graph) ?? "Root"]).join(" › ");
+      const base = {
+        graphPath,
+        nodeLabel: summaryNodeLabel(current),
+        nodeId: current.id,
+      };
+
+      if (action.mode !== undefined && action.mode !== null) {
+        try {
+          const value = modeName(parseMode(action.mode));
+          const fieldKey = "mode";
+          assignments.set(assignmentKey(graphPath, current, fieldKey), {
+            ...base,
+            field: "mode",
+            fieldKey,
+            value,
+            source,
+          });
+        } catch (error) {
+          warnings.push(`Node ${current.id}: ${error?.message ?? error}`);
+        }
+      }
+
+      if (action.widgets && typeof action.widgets === "object" && !Array.isArray(action.widgets)) {
+        for (const [name, value] of Object.entries(action.widgets)) {
+          const fieldKey = `widget:${name}`;
+          assignments.set(assignmentKey(graphPath, current, fieldKey), {
+            ...base,
+            field: name,
+            fieldKey,
+            value,
+            source,
+          });
+        }
+      }
+
+      if (
+        action.widget_indices &&
+        typeof action.widget_indices === "object" &&
+        !Array.isArray(action.widget_indices)
+      ) {
+        for (const [indexText, value] of Object.entries(action.widget_indices)) {
+          const index = Number(indexText);
+          const widgetName = current?.widgets?.[index]?.name;
+          const fieldKey = `widget-index:${indexText}`;
+          assignments.set(assignmentKey(graphPath, current, fieldKey), {
+            ...base,
+            field: widgetName ? `${widgetName} [${indexText}]` : `widget [${indexText}]`,
+            fieldKey,
+            value,
+            source,
+          });
+        }
+      }
+    }
+  }
+
+  return assignments;
+}
+
+function summaryValueKey(cell) {
+  if (!cell) return "__untouched__";
+  try {
+    return JSON.stringify(cell.value);
+  } catch {
+    return String(cell.value);
+  }
+}
+
+export function buildPresetMatrix(config, rootGraph) {
+  validateConfig(config);
+  const presets = sortedPresetNames(config);
+  const warnings = [];
+  const pathByGraph = graphBreadcrumbMap(rootGraph);
+  const defaults = collectSummaryAssignments(
+    rootGraph,
+    config.defaults,
+    "default",
+    warnings,
+    pathByGraph,
+  );
+  const effectiveByPreset = new Map();
+  const rowMetadata = new Map(defaults);
+
+  for (const presetName of presets) {
+    const effective = new Map();
+    for (const [key, cell] of defaults) effective.set(key, { ...cell });
+    const overrides = collectSummaryAssignments(
+      rootGraph,
+      config.presets[presetName],
+      "preset",
+      warnings,
+      pathByGraph,
+    );
+    for (const [key, cell] of overrides) {
+      effective.set(key, cell);
+      rowMetadata.set(key, cell);
+    }
+    effectiveByPreset.set(presetName, effective);
+  }
+
+  const rows = [...rowMetadata.entries()].map(([key, metadata]) => {
+    const cells = Object.fromEntries(
+      presets.map((presetName) => [presetName, effectiveByPreset.get(presetName)?.get(key) ?? null]),
+    );
+    const values = [defaults.get(key) ?? null, ...presets.map((name) => cells[name])];
+    return {
+      key,
+      graphPath: metadata.graphPath,
+      nodeLabel: metadata.nodeLabel,
+      nodeId: metadata.nodeId,
+      field: metadata.field,
+      defaultCell: defaults.get(key) ?? null,
+      cells,
+      different: new Set(values.map(summaryValueKey)).size > 1,
+    };
+  });
+
+  rows.sort((left, right) =>
+    left.graphPath.localeCompare(right.graphPath, undefined, { numeric: true, sensitivity: "base" }) ||
+    left.nodeLabel.localeCompare(right.nodeLabel, undefined, { numeric: true, sensitivity: "base" }) ||
+    left.field.localeCompare(right.field, undefined, { numeric: true, sensitivity: "base" }),
+  );
+
+  return {
+    presets,
+    rows,
+    warnings: [...new Set(warnings)],
+  };
+}
+
+export function validateConfig(config) {
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error("presets.json must contain one JSON object");
+  }
+  if (!config.presets || typeof config.presets !== "object" || Array.isArray(config.presets)) {
+    throw new Error('presets.json needs a "presets" object');
+  }
+  const names = Object.keys(config.presets);
+  if (names.length === 0) throw new Error("At least one preset is required");
+  for (const name of names) {
+    const spec = config.presets[name];
+    if (!Array.isArray(spec) && !Array.isArray(spec?.actions)) {
+      throw new Error(`Preset ${JSON.stringify(name)} must be an action array or an object with an actions array`);
+    }
+  }
+  return config;
+}
+
+export function applyPreset(config, presetName, context) {
+  validateConfig(config);
+  if (!(presetName in config.presets)) {
+    throw new Error(`Preset ${JSON.stringify(presetName)} does not exist`);
+  }
+
+  const result = {
+    preset: presetName,
+    changedWidgets: 0,
+    changedModes: 0,
+    changedNodeIds: new Set(),
+    changedGraphs: new Set(),
+    errors: [],
+    warnings: [],
+    aborted: false,
+  };
+  const actions = [
+    ...actionsFrom(config.defaults),
+    ...actionsFrom(config.presets[presetName]),
+  ];
+  const pendingWidgets = [];
+  const pendingModes = new Map();
+
+  // Resolve and validate the complete preset before mutating the graph. This
+  // prevents a stale node ID or renamed widget from leaving the canvas in a
+  // partially applied configuration.
+  for (let index = 0; index < actions.length; index += 1) {
+    const action = actions[index];
+    if (!action || typeof action !== "object" || Array.isArray(action)) {
+      result.errors.push(`Action ${index + 1} is not an object`);
+      continue;
+    }
+    if (action.target === undefined && !Array.isArray(action.targets)) {
+      result.errors.push(`Action ${index + 1} has no target or targets`);
+      continue;
+    }
+
+    const nodes = resolveActionNodes(context.graph, action, result);
+    for (const node of nodes) {
+      let requestedMode = action.mode;
+      if (requestedMode === undefined && action.bypass !== undefined) {
+        requestedMode = action.bypass ? "bypass" : "active";
+      }
+      if (requestedMode !== undefined) {
+        try {
+          const mode = parseMode(requestedMode);
+          pendingModes.set(node, mode);
+        } catch (error) {
+          result.errors.push(`Node ${node.id}: ${error?.message ?? error}`);
+        }
+      }
+
+      if (action.widgets && typeof action.widgets === "object") {
+        for (const [name, value] of Object.entries(action.widgets)) {
+          const widget = (node.widgets ?? []).find((candidate) => candidate?.name === name);
+          if (!widget) {
+            result.errors.push(`Node ${node.id} has no widget named ${JSON.stringify(name)}`);
+            continue;
+          }
+          if (connectedWidgetNames(node).has(widget.name)) {
+            result.errors.push(
+              `Node ${node.id} widget ${JSON.stringify(widget.name)} is connected; target its upstream Primitive/value node instead`,
+            );
+            continue;
+          }
+          pendingWidgets.push({ node, widget, value });
+        }
+      }
+
+      if (action.widget_indices && typeof action.widget_indices === "object") {
+        for (const [rawIndex, value] of Object.entries(action.widget_indices)) {
+          const widgetIndex = Number(rawIndex);
+          const widget = (node.widgets ?? [])[widgetIndex];
+          if (!widget) {
+            result.errors.push(`Node ${node.id} has no widget at index ${rawIndex}`);
+            continue;
+          }
+          if (connectedWidgetNames(node).has(widget.name)) {
+            result.errors.push(
+              `Node ${node.id} widget ${JSON.stringify(widget.name)} is connected; target its upstream Primitive/value node instead`,
+            );
+            continue;
+          }
+          pendingWidgets.push({ node, widget, value });
+        }
+      }
+    }
+  }
+
+  if (result.errors.length > 0 && config.options?.abort_on_error !== false) {
+    result.aborted = true;
+    return result;
+  }
+
+  for (const { node, widget, value } of pendingWidgets) {
+    setWidgetValue(node, widget, value, context, result);
+  }
+
+  // Widget callbacks can rebuild or synchronize node state. Modes therefore
+  // must be the final mutation, with the last defaults/preset action winning.
+  for (const [node, mode] of pendingModes) {
+    applyNodeMode(node, mode, context, result);
+  }
+
+  finishGraphChanges(context, result);
+
+  return result;
+}
+
+function jsonClone(value) {
+  if (value === undefined) return undefined;
+  return JSON.parse(JSON.stringify(value));
+}
+
+function isCapturableWidget(widget) {
+  if (!widget?.name) return false;
+  if (widget.type === "button") return false;
+  if (widget.serialize === false) return false;
+  if (widget.options?.serialize === false) return false;
+  return true;
+}
+
+export function captureNodeAction(node) {
+  const linked = connectedWidgetNames(node);
+  const widgets = {};
+  const skippedConnected = [];
+  const skippedUnserializable = [];
+
+  for (const widget of node?.widgets ?? []) {
+    if (!isCapturableWidget(widget)) continue;
+    if (linked.has(widget.name)) {
+      skippedConnected.push(widget.name);
+      continue;
+    }
+    try {
+      const value = jsonClone(widget.value);
+      if (value !== undefined) widgets[widget.name] = value;
+    } catch {
+      skippedUnserializable.push(widget.name);
+    }
+  }
+
+  const ownerGraphId = graphId(node?.graph);
+  const capturedType = node?.comfyClass ?? nodeType(node);
+  const target = ownerGraphId
+    ? { graph_id: ownerGraphId, id: node.id, ...(capturedType ? { type: capturedType } : {}) }
+    : { id: node.id, ...(capturedType ? { type: capturedType } : {}) };
+  const action = {
+    target,
+    mode: modeName(node.mode),
+  };
+  if (Object.keys(widgets).length > 0) action.widgets = widgets;
+
+  return { action, skippedConnected, skippedUnserializable };
+}

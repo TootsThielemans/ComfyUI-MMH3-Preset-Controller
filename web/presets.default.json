@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "options": {
+    "apply_on_load": false,
+    "abort_on_error": true
+  },
+  "defaults": [],
+  "presets": {
+    "None": []
+  }
+}
