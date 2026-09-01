@@ -5,6 +5,7 @@ import {
   buildPresetMatrix,
   buildUpdatedPresetActions,
   captureNodeAction,
+  preparePortableTargets,
   sortedPresetNames,
   validateConfig,
 } from "./preset_core.js";
@@ -98,6 +99,12 @@ async function loadConfig(
 
   const previous = selectPreset ?? state.lastPreset ?? widget.value;
   const config = await fetchConfig();
+  const portability = preparePortableTargets(config, app.graph);
+  if (portability.warnings.length) {
+    console.group("[MM H3 Presets] Portable target preparation");
+    for (const message of portability.warnings) console.warn(message);
+    console.groupEnd();
+  }
   const names = sortedPresetNames(config);
   state.config = config;
   setComboValues(widget, names.length ? [...names, RELOAD_COMMAND] : [EMPTY_PRESET_VALUE, RELOAD_COMMAND]);
@@ -314,7 +321,7 @@ async function copyText(text) {
 }
 
 async function copyActions(nodes) {
-  const captured = nodes.map(captureNodeAction);
+  const captured = nodes.map((current) => captureNodeAction(current, app.graph));
   const actions = captured.map((item) => item.action);
   await copyText(JSON.stringify(actions, null, 2));
 
@@ -329,11 +336,12 @@ async function copyActions(nodes) {
 
 function captureKey(action) {
   const target = action.target ?? {};
+  if (target.preset_id) return `portable:${target.preset_id}`;
   return `${target.graph_id ?? "root"}:${target.id}`;
 }
 
 function addActionsToBuffer(nodes) {
-  const captured = nodes.map(captureNodeAction);
+  const captured = nodes.map((current) => captureNodeAction(current, app.graph));
   for (const item of captured) {
     captureBuffer.set(captureKey(item.action), item);
   }

@@ -1,3 +1,6 @@
+const PORTABLE_TARGET_PROPERTY = "MMH3 Preset Target ID";
+const LEGACY_TARGETS_PROPERTY = "MMH3 Legacy Preset Targets";
+
 const MODE_NAMES = new Map([
   ["active", 0],
   ["always", 0],
@@ -80,6 +83,69 @@ function searchName(node) {
   return node?.properties?.["Node name for S&R"];
 }
 
+function storedPortableTargetId(node) {
+  const value = node?.properties?.[PORTABLE_TARGET_PROPERTY];
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function storedLegacyTargetAliases(node) {
+  const value = node?.properties?.[LEGACY_TARGETS_PROPERTY];
+  if (Array.isArray(value)) return value.map(String);
+  if (typeof value === "string" && value) return [value];
+  return [];
+}
+
+function newPortableTargetId() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  return `mmh3-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+}
+
+function markPropertyChange(node, rootGraph = null) {
+  const graph = ownerGraph(node, rootGraph);
+  graph?.change?.();
+  graph?.setDirtyCanvas?.(true, true);
+  if (rootGraph && graph && rootGraph !== graph) {
+    rootGraph.change?.();
+    rootGraph.setDirtyCanvas?.(true, true);
+  }
+  node?.setDirtyCanvas?.(true, true);
+}
+
+function ensurePortableTargetId(node, rootGraph = null) {
+  const existing = storedPortableTargetId(node);
+  if (existing) return existing;
+  node.properties ??= {};
+  const created = newPortableTargetId();
+  node.properties[PORTABLE_TARGET_PROPERTY] = created;
+  markPropertyChange(node, rootGraph);
+  return created;
+}
+
+function legacyTargetAlias(selector) {
+  if (!selector || typeof selector !== "object" || Array.isArray(selector)) return null;
+  if (selector.id === undefined) return null;
+  const graph = selector.graph_id ?? selector.graph;
+  if (graph === "*") return null;
+  const unsupported = ["locator", "title", "search_name", "properties", "index", "all", "recursive"]
+    .some((key) => selector[key] !== undefined);
+  if (unsupported) return null;
+  return `legacy:${JSON.stringify({
+    graph_id: graph === undefined || graph === null || graph === "" ? null : String(graph),
+    id: String(selector.id),
+    type: selector.type === undefined ? null : String(selector.type),
+  })}`;
+}
+
+function addLegacyTargetAlias(node, alias, rootGraph = null) {
+  if (!alias) return false;
+  const current = storedLegacyTargetAliases(node);
+  if (current.includes(alias)) return false;
+  node.properties ??= {};
+  node.properties[LEGACY_TARGETS_PROPERTY] = [...current, alias];
+  markPropertyChange(node, rootGraph);
+  return true;
+}
+
 function propertyMatches(node, expected) {
   if (!expected || typeof expected !== "object" || Array.isArray(expected)) {
     return true;
@@ -90,6 +156,47 @@ function propertyMatches(node, expected) {
 }
 
 function selectObjectTarget(rootGraph, selector) {
+  const requestedPortableId = selector.preset_id;
+  if (requestedPortableId !== undefined) {
+    let matches = graphEntries(rootGraph, true)
+      .map(({ node }) => node)
+      .filter((node) => storedPortableTargetId(node) === String(requestedPortableId))
+      .filter((node) => {
+        if (
+          selector.type !== undefined &&
+          nodeType(node) !== selector.type &&
+          node.comfyClass !== selector.type
+        ) return false;
+        return true;
+      });
+    matches.sort(byId);
+    if (matches.length > 1) {
+      return {
+        nodes: [],
+        error: `Portable preset target ${JSON.stringify(requestedPortableId)} matched ${matches.length} nodes; the block was probably duplicated in the same workflow`,
+      };
+    }
+    if (matches.length === 0) {
+      return { nodes: [], error: `Portable preset target ${JSON.stringify(requestedPortableId)} matched no nodes` };
+    }
+    return { nodes: matches, error: null };
+  }
+
+  const alias = legacyTargetAlias(selector);
+  if (alias) {
+    let portableMatches = graphEntries(rootGraph, true)
+      .map(({ node }) => node)
+      .filter((node) => storedLegacyTargetAliases(node).includes(alias));
+    portableMatches.sort(byId);
+    if (portableMatches.length > 1) {
+      return {
+        nodes: [],
+        error: `Legacy preset target ${JSON.stringify(selector)} matched ${portableMatches.length} copied nodes; the same preset block appears more than once`,
+      };
+    }
+    if (portableMatches.length === 1) return { nodes: portableMatches, error: null };
+  }
+
   const requestedGraphId = selector.graph_id ?? selector.graph;
   const recursive = selector.recursive === true || requestedGraphId !== undefined;
   let entries = graphEntries(rootGraph, recursive);
@@ -383,7 +490,7 @@ export function buildUpdatedPresetActions(config, presetName, rootGraph, draftAc
   const skippedConnected = [];
   const skippedUnserializable = [];
   for (const [key, current] of existingNodes) {
-    const captured = captureNodeAction(current);
+    const captured = captureNodeAction(current, rootGraph);
     merged.set(key, captured.action);
     skippedConnected.push(...captured.skippedConnected.map((name) => `${key}:${name}`));
     skippedUnserializable.push(...captured.skippedUnserializable.map((name) => `${key}:${name}`));
@@ -400,7 +507,7 @@ export function buildUpdatedPresetActions(config, presetName, rootGraph, draftAc
       for (const current of resolved.nodes) {
         const key = nodeKey(current, rootGraph);
         if (!merged.has(key)) newDraftNodes += 1;
-        const captured = captureNodeAction(current);
+        const captured = captureNodeAction(current, rootGraph);
         merged.set(key, captured.action);
         skippedConnected.push(...captured.skippedConnected.map((name) => `${key}:${name}`));
         skippedUnserializable.push(...captured.skippedUnserializable.map((name) => `${key}:${name}`));
@@ -415,6 +522,39 @@ export function buildUpdatedPresetActions(config, presetName, rootGraph, draftAc
     skippedConnected,
     skippedUnserializable,
   };
+}
+
+export function preparePortableTargets(config, rootGraph) {
+  validateConfig(config);
+  let taggedNodes = 0;
+  const warnings = [];
+  const seen = new Set();
+  const collections = [actionsFrom(config.defaults), ...Object.values(config.presets).map(actionsFrom)];
+
+  for (const actions of collections) {
+    for (const action of actions) {
+      if (!action || typeof action !== "object" || Array.isArray(action)) continue;
+      const selectors = Array.isArray(action.targets) ? action.targets : [action.target];
+      for (const selector of selectors) {
+        const alias = legacyTargetAlias(selector);
+        if (!alias) continue;
+        const resolved = selectObjectTarget(rootGraph, selector);
+        if (resolved.error) {
+          warnings.push(resolved.error);
+          continue;
+        }
+        for (const current of resolved.nodes) {
+          const key = nodeKey(current, rootGraph);
+          const stampKey = `${key}:${alias}`;
+          if (seen.has(stampKey)) continue;
+          seen.add(stampKey);
+          if (addLegacyTargetAlias(current, alias, rootGraph)) taggedNodes += 1;
+        }
+      }
+    }
+  }
+
+  return { taggedNodes, warnings: [...new Set(warnings)] };
 }
 
 export function sortedPresetNames(config) {
@@ -795,7 +935,7 @@ function isCapturableWidget(widget) {
   return true;
 }
 
-export function captureNodeAction(node) {
+export function captureNodeAction(node, rootGraph = null) {
   const linked = connectedWidgetNames(node);
   const widgets = {};
   const skippedConnected = [];
@@ -815,11 +955,9 @@ export function captureNodeAction(node) {
     }
   }
 
-  const ownerGraphId = graphId(node?.graph);
   const capturedType = node?.comfyClass ?? nodeType(node);
-  const target = ownerGraphId
-    ? { graph_id: ownerGraphId, id: node.id, ...(capturedType ? { type: capturedType } : {}) }
-    : { id: node.id, ...(capturedType ? { type: capturedType } : {}) };
+  const targetId = ensurePortableTargetId(node, rootGraph);
+  const target = { preset_id: targetId, ...(capturedType ? { type: capturedType } : {}) };
   const action = {
     target,
     mode: modeName(node.mode),

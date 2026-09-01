@@ -90,13 +90,23 @@ Applying Preset A now bypasses X automatically. Y is untouched.
 
 This keeps older presets safe as the workflow grows without rewriting their saved JSON.
 
+## Copy a preset block into another workflow
+
+Preset-managed nodes now carry a stable preset ID with the node itself. If you copy/paste a LoRA or patch block into another workflow, the presets follow those copied nodes even though ComfyUI gives them new numeric node IDs.
+
+Nodes in the new workflow that were never part of those presets are left alone. Connecting the copied block to an existing sampler, guider, upscaler, or other pipeline does not make those surrounding nodes preset-managed.
+
+Existing presets created by older versions are tagged for copy/paste compatibility when the controller loads them in the original workflow. After opening the source workflow with the updated extension, you can copy the block normally. Updating an older preset also converts its stored targets to the new portable IDs.
+
+Do not paste the same preset-managed block twice into one workflow. The duplicated stable IDs are treated as ambiguous and preset application stops rather than guessing which copy to change.
+
 ## Subgraphs
 
 A preset draft can collect nodes from multiple graph levels.
 
 Add the root-level nodes first, enter a subgraph and add its nodes, then repeat for other subgraphs before saving.
 
-Subgraph targets store both the subgraph ID and the local node ID, so identical local IDs in different subgraphs do not collide.
+New captures use the same stable preset target IDs inside subgraphs, so copied subgraphs can keep their presets even when ComfyUI gives the copied graph and its nodes new IDs. Older graph-qualified targets remain supported.
 
 ## Preset Matrix
 
@@ -117,12 +127,12 @@ It defaults to showing differences only. Use **Refresh** after changing graph ti
 
 For each selected node, the extension stores:
 
-- workflow node ID;
+- a stable preset target ID;
 - node type;
 - serializable widget values; and
 - node mode.
 
-Moving or renaming the same node is safe because its ID stays the same. Cloning or replacing a node creates a new ID.
+Moving, renaming, or copying the node to another workflow keeps the preset target ID. Replacing a node creates a new target when you add it to a preset.
 
 ### Linked widget values
 
@@ -156,7 +166,7 @@ It is created from `web/presets.default.json` on first startup and is ignored by
 
 Older releases created an empty preset named `None`. This version removes that legacy empty entry on startup. It is not treated as a preset and does not bypass managed nodes.
 
-Presets target nodes in a particular workflow. Back up both the workflow and `presets.json` when moving the setup to another machine.
+Preset blocks can be copied between workflows on the same ComfyUI install. If you move the setup to another machine, copy `presets.json` as well as the workflow.
 
 ## Troubleshooting
 
@@ -168,6 +178,8 @@ Presets target nodes in a particular workflow. Back up both the workflow and `pr
 
 ## Technical details
 
+Newly captured nodes receive a stable preset ID stored in the node's serialized properties. That ID survives normal ComfyUI copy/paste, including nodes inside copied subgraphs. Older exact-ID targets are given a compatibility tag when they resolve in the source workflow.
+
 Preset-managed targets are calculated dynamically as the union of targets used across saved presets.
 
 For selected preset `P`:
@@ -178,7 +190,7 @@ implicit bypass targets = all managed targets - targets explicitly stored in P
 
 Historical presets are not expanded when a new managed node appears.
 
-Target matching supports exact node IDs and graph-qualified subgraph IDs. Manual configs can also use titles, `Node name for S&R`, types, indices, and recursive selectors. Ambiguous matches are rejected instead of guessed.
+Target matching prefers the portable preset ID for new captures. Legacy exact node IDs and graph-qualified subgraph IDs remain supported. Manual configs can also use titles, `Node name for S&R`, types, indices, and recursive selectors. Ambiguous matches are rejected instead of guessed.
 
 ComfyUI bypass is frontend graph state, so the extension applies modes and widget values in the browser before the normal queue process serializes the workflow.
 
